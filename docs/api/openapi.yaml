@@ -1,0 +1,2003 @@
+openapi: 3.1.0
+info:
+  title: AMANPangan API
+  version: 1.0.0
+  summary: Kontrak API resmi AMANPangan (Uji Organoleptik Digital, Pelaporan Masalah & Monitoring 57 SPPG)
+  description: |
+    Sumber kebenaran tunggal kontrak REST API untuk AMANPangan (Next.js monolith `/api/v1`).
+    Mengacu pada `SRS_2.pdf` Draft 3 (15 November 2026) dan `pembagian-tugas-amanpangan.md`.
+
+    ## Konvensi Utama
+    - Semua timestamp memakai ISO 8601 dengan offset zona waktu (`2026-10-23T09:15:00+07:00`).
+    - Semua ID server dan `client_id` memakai UUID v4 standar.
+    - Error selalu menggunakan struktur seragam `{ error: { kode, pesan, detail } }` (termasuk `405`).
+    - Semua endpoint terautentikasi memvalidasi `pengguna.status_aktif = true` di server agar akun nonaktif langsung ditolak (`403 AKUN_NONAKTIF`) tanpa menunggu JWT 7 hari kedaluwarsa.
+    - `PATCH /organoleptik/{id}` (koreksi uji), `PATCH /organoleptik/{id}/batch` (rekonsiliasi manual batch), dan ekspor `PDF` berada di luar kontrak MVP wajib (v1.1 / Bonus).
+
+    ## Peran (`peran_enum`)
+    - `admin` — pengelola sistem, akun, master SPPG/penerima, ambang perhatian, dashboard penuh
+    - `dinkes` — pemantau Dinas Kesehatan, kelola versi form indikator, audit log, dashboard penuh
+    - `sppg` — petugas dapur SPPG (menu, batch, uji `pra_distribusi`, tindak lanjut laporan)
+    - `penerima` — petugas sekolah/posyandu/PAUD (uji `penerimaan`, laporan masalah, lihat menu)
+    - `pimpinan` — Bupati/pimpinan (read-only dashboard ringkas & menu harian)
+servers:
+  - url: /api/v1
+    description: Origin aplikasi AMANPangan (Monolith Next.js)
+  - url: http://localhost:3000/api/v1
+    description: Lingkungan pengembangan lokal
+tags:
+  - name: System
+    description: Healthcheck layanan
+  - name: Auth
+    description: Login, refresh sesi, logout, dan profil pengguna (M1, FR-A1..A4)
+  - name: Master & Admin
+    description: Data induk SPPG, penerima manfaat, akun, versi form, ambang perhatian, audit log (M1, FR-A2..A3, FR-B7, FR-C7, FR-D9, NFR-7)
+  - name: Batch
+    description: Registrasi batch, rekonsiliasi otomatis, dan traceability (M5, FR-E1..E2, FR-D12)
+  - name: Organoleptik
+    description: Uji organoleptik penerimaan (M2) dan pra-distribusi SPPG (M3)
+  - name: Sync
+    description: Sinkronisasi offline batch push & two-way pull (M7, FR-H1..H7)
+  - name: Insiden
+    description: Pelaporan masalah makanan, foto bebas EXIF, dan alur status immutable (M4, FR-D1..D12)
+  - name: Menu
+    description: Transparansi menu harian & informasi alergen (M8, FR-G1..G3)
+  - name: Dashboard
+    description: Pemantauan 57 SPPG, rekap otomatis, batch perhatian, ekspor CSV (M6, FR-F1..F7)
+  - name: Notifikasi
+    description: Registrasi token push dan notifikasi in-app (FR-D5, FR-D8, FR-D9)
+
+security:
+  - BearerAuth: []
+
+paths:
+  /health:
+    get:
+      tags: [System]
+      summary: Cek kesehatan aplikasi & koneksi PostgreSQL
+      security: []
+      responses:
+        "200":
+          description: Layanan dan database sehat
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+        "503":
+          description: Koneksi database bermasalah
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+
+  /auth/login:
+    post:
+      tags: [Auth]
+      summary: Login berbasis peran dan penerbitan token (FR-A1, FR-A4)
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LoginRequest"
+      responses:
+        "200":
+          description: Login berhasil
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LoginResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          description: Kredensial salah (`KREDENSIAL_SALAH`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Akun nonaktif (`AKUN_NONAKTIF`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+
+  /auth/refresh:
+    post:
+      tags: [Auth]
+      summary: Tukar refresh token dengan access token baru (rotasi refresh token)
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RefreshRequest"
+      responses:
+        "200":
+          description: Token berhasil diperbarui
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RefreshResponse"
+        "401":
+          description: Refresh token tidak valid / kedaluwarsa / dicabut (`REFRESH_TIDAK_VALID`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Akun nonaktif (`AKUN_NONAKTIF`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /auth/logout:
+    post:
+      tags: [Auth]
+      summary: Cabut sesi perangkat saat ini dan hapus token push perangkat
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [device_id]
+              properties:
+                device_id:
+                  type: string
+                  minLength: 8
+                  maxLength: 128
+      responses:
+        "204":
+          description: Berhasil logout
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /auth/me:
+    get:
+      tags: [Auth]
+      summary: Ambil profil dan institusi pengguna aktif saat ini
+      responses:
+        "200":
+          description: Profil pengguna
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PenggunaProfil"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /sppg:
+    get:
+      tags: [Master & Admin]
+      summary: Daftar dapur SPPG (semua peran login)
+      parameters:
+        - name: wilayah
+          in: query
+          schema: { type: string }
+        - name: q
+          in: query
+          schema: { type: string }
+        - name: aktif
+          in: query
+          schema: { type: boolean }
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: Daftar SPPG
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, pagination]
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: "#/components/schemas/Sppg" }
+                  pagination: { $ref: "#/components/schemas/Pagination" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      tags: [Master & Admin]
+      summary: Tambah SPPG baru (peran `admin`)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateSppgRequest" }
+      responses:
+        "201":
+          description: SPPG dibuat
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Sppg" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+
+  /sppg/{id}:
+    patch:
+      tags: [Master & Admin]
+      summary: Ubah atau nonaktifkan SPPG (peran `admin`)
+      parameters: [{ $ref: "#/components/parameters/IdUuid" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UpdateSppgRequest" }
+      responses:
+        "200":
+          description: SPPG diperbarui
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Sppg" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+
+  /penerima:
+    get:
+      tags: [Master & Admin]
+      summary: Daftar penerima manfaat (terkunci ke institusi sendiri untuk peran `penerima`)
+      parameters:
+        - name: sppg_id
+          in: query
+          schema: { type: string, format: uuid }
+        - name: jenis
+          in: query
+          schema: { $ref: "#/components/schemas/JenisPenerima" }
+        - name: wilayah
+          in: query
+          schema: { type: string }
+        - name: q
+          in: query
+          schema: { type: string }
+        - name: aktif
+          in: query
+          schema: { type: boolean }
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: Daftar penerima manfaat
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, pagination]
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: "#/components/schemas/Penerima" }
+                  pagination: { $ref: "#/components/schemas/Pagination" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+    post:
+      tags: [Master & Admin]
+      summary: Tambah penerima manfaat baru (peran `admin`)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreatePenerimaRequest" }
+      responses:
+        "201":
+          description: Penerima dibuat
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Penerima" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+
+  /penerima/{id}:
+    patch:
+      tags: [Master & Admin]
+      summary: Ubah atau nonaktifkan penerima manfaat (peran `admin`)
+      parameters: [{ $ref: "#/components/parameters/IdUuid" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UpdatePenerimaRequest" }
+      responses:
+        "200":
+          description: Penerima diperbarui
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Penerima" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+
+  /pengguna:
+    get:
+      tags: [Master & Admin]
+      summary: Daftar akun pengguna tanpa password_hash (peran `admin`)
+      parameters:
+        - name: peran
+          in: query
+          schema: { $ref: "#/components/schemas/Peran" }
+        - name: sppg_id
+          in: query
+          schema: { type: string, format: uuid }
+        - name: penerima_id
+          in: query
+          schema: { type: string, format: uuid }
+        - name: aktif
+          in: query
+          schema: { type: boolean }
+        - name: q
+          in: query
+          schema: { type: string }
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: Daftar akun
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, pagination]
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: "#/components/schemas/PenggunaAdminView" }
+                  pagination: { $ref: "#/components/schemas/Pagination" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+    post:
+      tags: [Master & Admin]
+      summary: Tambah akun pengguna (peran `admin`)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreatePenggunaRequest" }
+      responses:
+        "201":
+          description: Akun dibuat
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PenggunaAdminView" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+
+  /pengguna/{id}:
+    patch:
+      tags: [Master & Admin]
+      summary: Ubah data akun atau nonaktifkan (`status_aktif=false` otomatis mencabut sesi & token push)
+      parameters: [{ $ref: "#/components/parameters/IdUuid" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UpdatePenggunaRequest" }
+      responses:
+        "200":
+          description: Akun diperbarui
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PenggunaAdminView" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+
+  /master/form-versi:
+    get:
+      tags: [Master & Admin]
+      summary: Ambil versi aktif komponen dan indikator form uji (FR-B7, FR-C7, FR-H7)
+      responses:
+        "200":
+          description: Versi form aktif
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/VersiForm" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    put:
+      tags: [Master & Admin]
+      summary: Terbitkan versi form indikator baru secara langsung (`versi + 1`, tanpa draft) — peran `dinkes`, `admin`
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PublishVersiFormRequest" }
+      responses:
+        "201":
+          description: Versi form baru diterbitkan dan aktif
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/VersiForm" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+
+  /master/ambang-perhatian:
+    get:
+      tags: [Master & Admin]
+      summary: Ambil ambang batch perlu perhatian (`dinkes`, `admin`)
+      responses:
+        "200":
+          description: Ambang aktif
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AmbangPerhatian" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+    put:
+      tags: [Master & Admin]
+      summary: Ubah ambang batch perlu perhatian (`admin`, aturan OR)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AmbangPerhatian" }
+      responses:
+        "200":
+          description: Ambang diperbarui
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AmbangPerhatian" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+
+  /audit-log:
+    get:
+      tags: [Master & Admin]
+      summary: Baca jejak audit immutable (`dinkes`, `admin`, read-only)
+      parameters:
+        - name: entitas
+          in: query
+          schema: { type: string }
+        - name: entitas_id
+          in: query
+          schema: { type: string, format: uuid }
+        - name: pengguna_id
+          in: query
+          schema: { type: string, format: uuid }
+        - name: dari
+          in: query
+          schema: { type: string, format: date-time }
+        - name: sampai
+          in: query
+          schema: { type: string, format: date-time }
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: Daftar audit log
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, pagination]
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: "#/components/schemas/AuditLogItem" }
+                  pagination: { $ref: "#/components/schemas/Pagination" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /batch:
+    post:
+      tags: [Batch]
+      summary: Daftarkan batch masak dan rekonsiliasi otomatis record menunggu verifikasi (peran `sppg`)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateBatchRequest" }
+      responses:
+        "201":
+          description: Batch terdaftar
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CreateBatchResponse" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+    get:
+      tags: [Batch]
+      summary: Pencarian batch masak (untuk dropdown & cache offline)
+      parameters:
+        - name: sppg_id
+          in: query
+          schema: { type: string, format: uuid }
+        - name: dari
+          in: query
+          schema: { type: string, format: date }
+        - name: sampai
+          in: query
+          schema: { type: string, format: date }
+        - name: kode
+          in: query
+          schema: { type: string }
+        - name: perlu_perhatian
+          in: query
+          schema: { type: boolean }
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: Daftar batch
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, pagination]
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: "#/components/schemas/BatchItem" }
+                  pagination: { $ref: "#/components/schemas/Pagination" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /batch/{id}/jejak:
+    get:
+      tags: [Batch]
+      summary: Penelusuran batch dari dapur SPPG ke penerima dan laporan masalah (FR-E2, FR-D12)
+      parameters: [{ $ref: "#/components/parameters/IdUuid" }]
+      responses:
+        "200":
+          description: Jejak batch lengkap dengan pemisahan pra_distribusi, penerimaan, dan laporan
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BatchJejakResponse" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /organoleptik:
+    post:
+      tags: [Organoleptik]
+      summary: Kirim satu uji organoleptik saat online (idempoten via `client_id`)
+      description: |
+        - Peran `penerima`: wajib `tipe = "penerimaan"` (`waktu_terima`, `keputusan`: `diterima` | `ditolak`).
+        - Peran `sppg`: wajib `tipe = "pra_distribusi"` (`jam_pemorsian`, `keputusan`: `didistribusikan` | `tidak_didistribusikan`).
+        - `kepala_sppg_snapshot` diisi otomatis oleh server dari tabel `sppg`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateOrganoleptikRequest"
+      responses:
+        "200":
+          description: Duplikat idempoten (`client_id` sudah tercatat sebelumnya)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/OrganoleptikSubmitResponse" }
+        "201":
+          description: Uji tercatat
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/OrganoleptikSubmitResponse" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+    get:
+      tags: [Organoleptik]
+      summary: Daftar hasil uji organoleptik sesuai cakupan peran
+      parameters:
+        - name: dari
+          in: query
+          schema: { type: string, format: date-time }
+        - name: sampai
+          in: query
+          schema: { type: string, format: date-time }
+        - name: sppg_id
+          in: query
+          schema: { type: string, format: uuid }
+        - name: penerima_id
+          in: query
+          schema: { type: string, format: uuid }
+        - name: batch_id
+          in: query
+          schema: { type: string, format: uuid }
+        - name: tipe
+          in: query
+          schema: { $ref: "#/components/schemas/TipeUji" }
+        - name: keputusan
+          in: query
+          schema: { $ref: "#/components/schemas/KeputusanUji" }
+        - name: status_batch
+          in: query
+          schema: { $ref: "#/components/schemas/StatusBatchRecord" }
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: Daftar uji organoleptik
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, pagination]
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: "#/components/schemas/OrganoleptikListItem" }
+                  pagination: { $ref: "#/components/schemas/Pagination" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /sync:
+    post:
+      tags: [Sync]
+      summary: Kirim antrean offline sekaligus (maks 50 record / 10 MB, partial rejection)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SyncPushRequest" }
+      responses:
+        "200":
+          description: Batch diproses per record (kegagalan satu record tidak membatalkan lainnya)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SyncPushResponse" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+
+  /sync/pull:
+    get:
+      tags: [Sync]
+      summary: Tarik pembaruan dua arah sejak cursor waktu terakhir
+      parameters:
+        - name: sejak
+          in: query
+          schema: { type: string, format: date-time }
+        - name: tipe
+          in: query
+          schema:
+            type: string
+            enum: [status_laporan, versi_form, batch, menu, semua]
+            default: semua
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 200, default: 100 }
+      responses:
+        "200":
+          description: Pembaruan berhasil ditarik
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SyncPullResponse" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /insiden:
+    post:
+      tags: [Insiden]
+      summary: Kirim laporan masalah makanan saat online (peran `penerima`, idempoten via `client_id`)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateInsidenRequest" }
+      responses:
+        "200":
+          description: Duplikat idempoten
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/InsidenSubmitResponse" }
+        "201":
+          description: Laporan tercatat
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/InsidenSubmitResponse" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+    get:
+      tags: [Insiden]
+      summary: Daftar laporan masalah sesuai cakupan peran
+      parameters:
+        - name: status
+          in: query
+          description: Nilai status dipisah koma
+          schema: { type: string }
+        - name: kategori
+          in: query
+          schema: { $ref: "#/components/schemas/KategoriLaporan" }
+        - name: prioritas
+          in: query
+          schema: { $ref: "#/components/schemas/Prioritas" }
+        - name: sppg_id
+          in: query
+          schema: { type: string, format: uuid }
+        - name: penerima_id
+          in: query
+          schema: { type: string, format: uuid }
+        - name: batch_id
+          in: query
+          schema: { type: string, format: uuid }
+        - name: dari
+          in: query
+          schema: { type: string, format: date-time }
+        - name: sampai
+          in: query
+          schema: { type: string, format: date-time }
+        - name: belum_ditanggapi
+          in: query
+          schema: { type: boolean }
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: Daftar laporan masalah
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, pagination]
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: "#/components/schemas/InsidenListItem" }
+                  pagination: { $ref: "#/components/schemas/Pagination" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /insiden/{id}:
+    get:
+      tags: [Insiden]
+      summary: Detail laporan masalah beserta riwayat status dan presigned `foto_url` (15 menit)
+      parameters: [{ $ref: "#/components/parameters/IdUuid" }]
+      responses:
+        "200":
+          description: Detail laporan
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/InsidenDetail" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    delete:
+      tags: [Insiden]
+      summary: Dilarang (laporan bersifat immutable, FR-D11)
+      parameters: [{ $ref: "#/components/parameters/IdUuid" }]
+      responses:
+        "405":
+          description: Selalu ditolak (`METODE_TIDAK_DIIZINKAN`)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+
+  /insiden/{id}/foto:
+    post:
+      tags: [Insiden]
+      summary: Upload foto laporan terpisah (maks 5 MB, cek magic bytes, strip EXIF/GPS server-side)
+      parameters: [{ $ref: "#/components/parameters/IdUuid" }]
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [foto]
+              properties:
+                foto:
+                  type: string
+                  format: binary
+      responses:
+        "200":
+          description: Menggantikan foto sebelumnya
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/InsidenFotoResponse" }
+        "201":
+          description: Foto baru tersimpan
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/InsidenFotoResponse" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+        "415":
+          description: Tipe file tidak didukung (`TIPE_FILE_TIDAK_DIDUKUNG`)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+
+  /insiden/{id}/status:
+    patch:
+      tags: [Insiden]
+      summary: Perbarui status laporan dengan optimistic lock (`versi_revisi`)
+      parameters: [{ $ref: "#/components/parameters/IdUuid" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UpdateInsidenStatusRequest" }
+      responses:
+        "200":
+          description: Status diperbarui
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/InsidenDetail" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+
+  /menu:
+    post:
+      tags: [Menu]
+      summary: Simpan menu harian beserta alergen (1 menu per SPPG per tanggal, peran `sppg`)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateMenuRequest" }
+      responses:
+        "201":
+          description: Menu dibuat
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MenuItemResponse" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+    get:
+      tags: [Menu]
+      summary: Daftar menu harian (semua peran login)
+      parameters:
+        - name: sppg_id
+          in: query
+          schema: { type: string, format: uuid }
+        - name: tanggal
+          in: query
+          schema: { type: string, format: date }
+        - name: dari
+          in: query
+          schema: { type: string, format: date }
+        - name: sampai
+          in: query
+          schema: { type: string, format: date }
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: Daftar menu
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, pagination]
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: "#/components/schemas/MenuItemResponse" }
+                  pagination: { $ref: "#/components/schemas/Pagination" }
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+
+  /menu/{id}:
+    patch:
+      tags: [Menu]
+      summary: Ubah menu harian secara parsial dengan optimistic lock (peran `sppg` pemilik)
+      parameters: [{ $ref: "#/components/parameters/IdUuid" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UpdateMenuRequest" }
+      responses:
+        "200":
+          description: Menu diperbarui
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MenuItemResponse" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /dashboard/ringkasan:
+    get:
+      tags: [Dashboard]
+      summary: Ringkasan diterima vs ditolak dan tren (`dinkes`, `admin`, `pimpinan`)
+      parameters:
+        - $ref: "#/components/parameters/DashDari"
+        - $ref: "#/components/parameters/DashSampai"
+        - $ref: "#/components/parameters/DashWilayah"
+        - $ref: "#/components/parameters/DashSppgId"
+        - $ref: "#/components/parameters/DashPenerimaId"
+        - $ref: "#/components/parameters/DashGranularitas"
+        - $ref: "#/components/parameters/DashTampilan"
+        - name: tipe
+          in: query
+          schema:
+            $ref: "#/components/schemas/TipeUji"
+            default: penerimaan
+        - name: rincian
+          in: query
+          schema: { type: string, enum: [sppg] }
+      responses:
+        "200":
+          description: Ringkasan dashboard
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DashboardRingkasanResponse" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+
+  /dashboard/insiden:
+    get:
+      tags: [Dashboard]
+      summary: Agregat laporan masalah dan prioritas tinggi terbuka (`dinkes`, `admin`, `pimpinan`)
+      parameters:
+        - $ref: "#/components/parameters/DashDari"
+        - $ref: "#/components/parameters/DashSampai"
+        - $ref: "#/components/parameters/DashWilayah"
+        - $ref: "#/components/parameters/DashSppgId"
+        - $ref: "#/components/parameters/DashPenerimaId"
+        - $ref: "#/components/parameters/DashGranularitas"
+        - $ref: "#/components/parameters/DashTampilan"
+      responses:
+        "200":
+          description: Agregat insiden
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DashboardInsidenResponse" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+
+  /dashboard/rekap:
+    get:
+      tags: [Dashboard]
+      summary: Rekap otomatis harian, mingguan, dan bulanan (FR-F5)
+      parameters:
+        - $ref: "#/components/parameters/DashDari"
+        - $ref: "#/components/parameters/DashSampai"
+        - $ref: "#/components/parameters/DashWilayah"
+        - $ref: "#/components/parameters/DashSppgId"
+        - $ref: "#/components/parameters/DashPenerimaId"
+        - name: periode
+          in: query
+          required: true
+          schema: { type: string, enum: [harian, mingguan, bulanan] }
+      responses:
+        "200":
+          description: Tabel rekap periode
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DashboardRekapResponse" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+
+  /dashboard/batch-perhatian:
+    get:
+      tags: [Dashboard]
+      summary: Daftar batch yang melewati ambang perhatian (FR-D9)
+      parameters:
+        - $ref: "#/components/parameters/DashDari"
+        - $ref: "#/components/parameters/DashSampai"
+        - $ref: "#/components/parameters/DashWilayah"
+        - $ref: "#/components/parameters/DashSppgId"
+      responses:
+        "200":
+          description: Daftar batch perhatian
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, terakhir_sinkron]
+                properties:
+                  terakhir_sinkron: { type: string, format: date-time }
+                  data:
+                    type: array
+                    items: { $ref: "#/components/schemas/BatchPerhatianItem" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /dashboard/ekspor:
+    get:
+      tags: [Dashboard]
+      summary: Unduh rekap dashboard dalam format CSV (PDF ditunda ke v1.1)
+      parameters:
+        - $ref: "#/components/parameters/DashDari"
+        - $ref: "#/components/parameters/DashSampai"
+        - $ref: "#/components/parameters/DashWilayah"
+        - $ref: "#/components/parameters/DashSppgId"
+        - name: jenis
+          in: query
+          required: true
+          schema: { type: string, enum: [ringkasan, insiden, rekap] }
+        - name: format
+          in: query
+          required: true
+          schema: { type: string, enum: [csv] }
+      responses:
+        "200":
+          description: Berkas CSV (sudah disanitasi terhadap formula injection)
+          content:
+            text/csv:
+              schema: { type: string, format: binary }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+
+  /perangkat/token:
+    post:
+      tags: [Notifikasi]
+      summary: Daftarkan / perbarui token push perangkat (Web Push VAPID atau FCM)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RegisterPushTokenRequest" }
+      responses:
+        "200":
+          description: Token diperbarui
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [terdaftar]
+                properties:
+                  terdaftar: { type: boolean }
+        "201":
+          description: Token baru didaftarkan
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [terdaftar]
+                properties:
+                  terdaftar: { type: boolean }
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+
+  /perangkat/token/{device_id}:
+    delete:
+      tags: [Notifikasi]
+      summary: Cabut token push perangkat saat logout
+      parameters:
+        - name: device_id
+          in: path
+          required: true
+          schema: { type: string, minLength: 8, maxLength: 128 }
+      responses:
+        "204":
+          description: Token dihapus
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /notifikasi:
+    get:
+      tags: [Notifikasi]
+      summary: Daftar notifikasi in-app milik pengguna
+      parameters:
+        - name: belum_dibaca
+          in: query
+          schema: { type: boolean }
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: Daftar notifikasi
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, pagination, jumlah_belum_dibaca]
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: "#/components/schemas/NotifikasiItem" }
+                  pagination: { $ref: "#/components/schemas/Pagination" }
+                  jumlah_belum_dibaca: { type: integer, minimum: 0 }
+
+  /notifikasi/{id}/dibaca:
+    patch:
+      tags: [Notifikasi]
+      summary: Tandai satu notifikasi sudah dibaca
+      parameters: [{ $ref: "#/components/parameters/IdUuid" }]
+      responses:
+        "200":
+          description: Notifikasi ditandai dibaca
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/NotifikasiItem" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  parameters:
+    IdUuid:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    Cursor:
+      name: cursor
+      in: query
+      schema: { type: string }
+    Limit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+    DashDari:
+      name: dari
+      in: query
+      schema: { type: string, format: date }
+    DashSampai:
+      name: sampai
+      in: query
+      schema: { type: string, format: date }
+    DashWilayah:
+      name: wilayah
+      in: query
+      schema: { type: string }
+    DashSppgId:
+      name: sppg_id
+      in: query
+      schema: { type: string, format: uuid }
+    DashPenerimaId:
+      name: penerima_id
+      in: query
+      schema: { type: string, format: uuid }
+    DashGranularitas:
+      name: granularitas
+      in: query
+      schema: { type: string, enum: [harian, mingguan, bulanan], default: harian }
+    DashTampilan:
+      name: tampilan
+      in: query
+      schema: { type: string, enum: [lengkap, ringkas], default: lengkap }
+
+  responses:
+    BadRequest:
+      description: Request JSON tidak valid
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorResponse" }
+    Unauthorized:
+      description: Token tidak valid / hilang / kedaluwarsa
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorResponse" }
+    Forbidden:
+      description: Tidak memiliki hak akses (`AKSES_DITOLAK` / `AKUN_NONAKTIF`)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorResponse" }
+    NotFound:
+      description: Resource tidak ditemukan (`TIDAK_DITEMUKAN`)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorResponse" }
+    Conflict:
+      description: Konflik data atau optimistic lock (`SUDAH_DIUBAH`, `*_SUDAH_ADA`, `LAPORAN_SUDAH_FINAL`)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorResponse" }
+    PayloadTooLarge:
+      description: Ukuran payload atau file melewati batas (`FILE_TERLALU_BESAR`)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorResponse" }
+    UnprocessableEntity:
+      description: Validasi bisnis gagal (`VALIDASI_GAGAL`, `FORM_USANG`, `BATCH_TIDAK_KENAL`, `TRANSISI_TIDAK_VALID`, `RENTANG_TERLALU_BESAR`)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorResponse" }
+    TooManyRequests:
+      description: Terlalu banyak permintaan (`TERLALU_BANYAK_REQUEST`)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorResponse" }
+
+  schemas:
+    Peran:
+      type: string
+      enum: [admin, dinkes, sppg, penerima, pimpinan]
+    JenisPenerima:
+      type: string
+      enum: [sekolah, posyandu, paud]
+    TipeUji:
+      type: string
+      enum: [penerimaan, pra_distribusi]
+    KeputusanPenerimaan:
+      type: string
+      enum: [diterima, ditolak]
+    KeputusanPraDistribusi:
+      type: string
+      enum: [didistribusikan, tidak_didistribusikan]
+    KeputusanUji:
+      type: string
+      enum: [diterima, ditolak, didistribusikan, tidak_didistribusikan]
+    StatusBatchRecord:
+      type: string
+      enum: [terverifikasi, menunggu_verifikasi_batch]
+    KategoriLaporan:
+      type: string
+      enum:
+        - benda_asing
+        - basi_berbau
+        - rasa_tidak_normal
+        - mentah_kurang_matang
+        - kontaminasi
+        - kemasan_rusak_tumpah
+        - gejala_kesehatan
+        - lainnya
+    StatusLaporan:
+      type: string
+      enum: [terkirim, diterima_sppg, ditindaklanjuti, selesai, dibatalkan]
+    Prioritas:
+      type: string
+      enum: [normal, tinggi]
+    PlatformPush:
+      type: string
+      enum: [webpush, android_fcm]
+    TipeNotifikasi:
+      type: string
+      enum:
+        - laporan_baru
+        - laporan_prioritas_tinggi
+        - batch_perlu_perhatian
+        - status_laporan_berubah
+        - uji_ditolak
+    KodeError:
+      type: string
+      enum:
+        - VALIDASI_GAGAL
+        - KREDENSIAL_SALAH
+        - TOKEN_TIDAK_VALID
+        - REFRESH_TIDAK_VALID
+        - AKUN_NONAKTIF
+        - AKSES_DITOLAK
+        - TIDAK_DITEMUKAN
+        - METODE_TIDAK_DIIZINKAN
+        - SUDAH_DIUBAH
+        - PENGGUNA_SUDAH_ADA
+        - SPPG_SUDAH_ADA
+        - PENERIMA_SUDAH_ADA
+        - BATCH_SUDAH_ADA
+        - MENU_SUDAH_ADA
+        - LAPORAN_SUDAH_FINAL
+        - FILE_TERLALU_BESAR
+        - TIPE_FILE_TIDAK_DIDUKUNG
+        - FORM_USANG
+        - BATCH_TIDAK_KENAL
+        - TRANSISI_TIDAK_VALID
+        - RENTANG_TERLALU_BESAR
+        - TERLALU_BANYAK_REQUEST
+        - KESALAHAN_SERVER
+        - LAYANAN_TIDAK_TERSEDIA
+
+    ErrorDetail:
+      type: object
+      required: [field, masalah]
+      properties:
+        field: { type: string }
+        masalah: { type: string }
+
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [kode, pesan]
+          properties:
+            kode: { $ref: "#/components/schemas/KodeError" }
+            pesan: { type: string }
+            detail:
+              type: array
+              items: { $ref: "#/components/schemas/ErrorDetail" }
+
+    Pagination:
+      type: object
+      required: [next_cursor, has_more]
+      properties:
+        next_cursor: { type: ["string", "null"] }
+        has_more: { type: boolean }
+        jumlah_total_estimasi: { type: integer, minimum: 0 }
+
+    HealthResponse:
+      type: object
+      required: [status, db, waktu_server]
+      properties:
+        status: { type: string, enum: [ok, degraded] }
+        db: { type: string, enum: [ok, error] }
+        waktu_server: { type: string, format: date-time }
+
+    BatchRefInput:
+      type: object
+      properties:
+        batch_id: { type: ["string", "null"], format: uuid }
+        kode_batch_manual: { type: ["string", "null"], maxLength: 30 }
+
+    InstitusiInfo:
+      type: object
+      required: [tipe, id, nama, alamat]
+      properties:
+        tipe: { type: string, enum: [sppg, penerima_manfaat] }
+        id: { type: string, format: uuid }
+        nama: { type: string }
+        alamat: { type: string }
+        sppg_id: { type: ["string", "null"], format: uuid }
+        kepala_sppg: { type: ["string", "null"] }
+
+    PenggunaProfil:
+      type: object
+      required: [id, username, nama, peran, institusi]
+      properties:
+        id: { type: string, format: uuid }
+        username: { type: string }
+        nama: { type: string }
+        peran: { $ref: "#/components/schemas/Peran" }
+        institusi:
+          oneOf:
+            - $ref: "#/components/schemas/InstitusiInfo"
+            - type: "null"
+
+    LoginRequest:
+      type: object
+      required: [username, password, device_id]
+      properties:
+        username: { type: string, minLength: 3, maxLength: 64 }
+        password: { type: string, minLength: 8, maxLength: 128 }
+        device_id: { type: string, minLength: 8, maxLength: 128 }
+
+    LoginResponse:
+      type: object
+      required: [access_token, refresh_token, expires_in, pengguna]
+      properties:
+        access_token: { type: string }
+        refresh_token: { type: string }
+        expires_in: { type: integer, example: 604800 }
+        pengguna: { $ref: "#/components/schemas/PenggunaProfil" }
+
+    RefreshRequest:
+      type: object
+      required: [refresh_token, device_id]
+      properties:
+        refresh_token: { type: string, minLength: 16 }
+        device_id: { type: string, minLength: 8, maxLength: 128 }
+
+    RefreshResponse:
+      type: object
+      required: [access_token, refresh_token, expires_in]
+      properties:
+        access_token: { type: string }
+        refresh_token: { type: string }
+        expires_in: { type: integer, example: 604800 }
+
+    Sppg:
+      type: object
+      required: [id, kode, nama, kepala_sppg, alamat, wilayah, status_aktif]
+      properties:
+        id: { type: string, format: uuid }
+        kode: { type: string }
+        nama: { type: string }
+        kepala_sppg: { type: string }
+        alamat: { type: string }
+        wilayah: { type: string }
+        status_aktif: { type: boolean }
+
+    CreateSppgRequest:
+      type: object
+      required: [kode, nama, kepala_sppg, alamat, wilayah]
+      properties:
+        kode: { type: string, minLength: 2, maxLength: 20 }
+        nama: { type: string, minLength: 3, maxLength: 150 }
+        kepala_sppg: { type: string, minLength: 3, maxLength: 150 }
+        alamat: { type: string, minLength: 5 }
+        wilayah: { type: string, minLength: 2, maxLength: 100 }
+
+    UpdateSppgRequest:
+      type: object
+      properties:
+        nama: { type: string, minLength: 3, maxLength: 150 }
+        kepala_sppg: { type: string, minLength: 3, maxLength: 150 }
+        alamat: { type: string, minLength: 5 }
+        wilayah: { type: string, minLength: 2, maxLength: 100 }
+        status_aktif: { type: boolean }
+
+    Penerima:
+      type: object
+      required: [id, kode, sppg_id, nama, jenis, alamat, wilayah, jumlah_penerima, status_aktif]
+      properties:
+        id: { type: string, format: uuid }
+        kode: { type: string }
+        sppg_id: { type: string, format: uuid }
+        nama: { type: string }
+        jenis: { $ref: "#/components/schemas/JenisPenerima" }
+        alamat: { type: string }
+        wilayah: { type: string }
+        jumlah_penerima: { type: integer, minimum: 0 }
+        status_aktif: { type: boolean }
+
+    CreatePenerimaRequest:
+      type: object
+      required: [kode, sppg_id, nama, jenis, alamat, wilayah]
+      properties:
+        kode: { type: string, minLength: 2, maxLength: 20 }
+        sppg_id: { type: string, format: uuid }
+        nama: { type: string, minLength: 3, maxLength: 150 }
+        jenis: { $ref: "#/components/schemas/JenisPenerima" }
+        alamat: { type: string, minLength: 5 }
+        wilayah: { type: string, minLength: 2, maxLength: 100 }
+        jumlah_penerima: { type: integer, minimum: 0, default: 0 }
+
+    UpdatePenerimaRequest:
+      type: object
+      properties:
+        sppg_id: { type: string, format: uuid }
+        nama: { type: string, minLength: 3, maxLength: 150 }
+        jenis: { $ref: "#/components/schemas/JenisPenerima" }
+        alamat: { type: string, minLength: 5 }
+        wilayah: { type: string, minLength: 2, maxLength: 100 }
+        jumlah_penerima: { type: integer, minimum: 0 }
+        status_aktif: { type: boolean }
+
+    PenggunaAdminView:
+      type: object
+      required: [id, username, nama, peran, sppg_id, penerima_id, status_aktif]
+      properties:
+        id: { type: string, format: uuid }
+        username: { type: string }
+        nama: { type: string }
+        peran: { $ref: "#/components/schemas/Peran" }
+        sppg_id: { type: ["string", "null"], format: uuid }
+        penerima_id: { type: ["string", "null"], format: uuid }
+        status_aktif: { type: boolean }
+
+    CreatePenggunaRequest:
+      type: object
+      required: [username, password_awal, nama, peran]
+      properties:
+        username: { type: string, minLength: 3, maxLength: 64 }
+        password_awal: { type: string, minLength: 8, maxLength: 128 }
+        nama: { type: string, minLength: 2, maxLength: 150 }
+        peran: { $ref: "#/components/schemas/Peran" }
+        sppg_id: { type: ["string", "null"], format: uuid }
+        penerima_id: { type: ["string", "null"], format: uuid }
+
+    UpdatePenggunaRequest:
+      type: object
+      properties:
+        nama: { type: string, minLength: 2, maxLength: 150 }
+        peran: { $ref: "#/components/schemas/Peran" }
+        sppg_id: { type: ["string", "null"], format: uuid }
+        penerima_id: { type: ["string", "null"], format: uuid }
+        password_baru: { type: string, minLength: 8, maxLength: 128 }
+        status_aktif: { type: boolean }
+
+    IndikatorDef:
+      type: object
+      required: [kunci, label, pilihan]
+      properties:
+        kunci: { type: string, minLength: 2, maxLength: 50 }
+        label: { type: string, minLength: 2, maxLength: 100 }
+        pilihan:
+          type: array
+          minItems: 2
+          items: { type: string }
+
+    VersiForm:
+      type: object
+      required: [versi, aktif_sejak, komponen, indikator]
+      properties:
+        versi: { type: integer, minimum: 1 }
+        aktif_sejak: { type: string, format: date-time }
+        komponen:
+          type: array
+          minItems: 1
+          items: { type: string }
+        indikator:
+          type: array
+          minItems: 1
+          items: { $ref: "#/components/schemas/IndikatorDef" }
+
+    PublishVersiFormRequest:
+      type: object
+      required: [komponen, indikator]
+      properties:
+        komponen:
+          type: array
+          minItems: 1
+          items: { type: string }
+        indikator:
+          type: array
+          minItems: 1
+          items: { $ref: "#/components/schemas/IndikatorDef" }
+
+    AmbangPerhatian:
+      type: object
+      required: [jumlah_laporan_min, porsi_terdampak_min]
+      properties:
+        jumlah_laporan_min: { type: integer, minimum: 1 }
+        porsi_terdampak_min: { type: integer, minimum: 1 }
+
+    AuditLogItem:
+      type: object
+      required: [id, aksi, entitas, entitas_id, waktu]
+      properties:
+        id: { type: string, format: uuid }
+        pengguna:
+          type: ["object", "null"]
+          properties:
+            id: { type: string, format: uuid }
+            nama: { type: string }
+        aksi: { type: string }
+        entitas: { type: string }
+        entitas_id: { type: string, format: uuid }
+        nilai_sebelum: { type: ["object", "null"] }
+        nilai_sesudah: { type: ["object", "null"] }
+        waktu: { type: string, format: date-time }
+
+    CreateBatchRequest:
+      type: object
+      required: [sppg_id, tanggal_masak, kode_batch]
+      properties:
+        sppg_id: { type: string, format: uuid }
+        tanggal_masak: { type: string, format: date }
+        kode_batch: { type: string, pattern: "^[A-Za-z0-9_-]{3,30}$" }
+        menu_id: { type: ["string", "null"], format: uuid }
+        jumlah_porsi: { type: ["integer", "null"], minimum: 1 }
+
+    CreateBatchResponse:
+      type: object
+      required: [batch_id, sppg_id, tanggal_masak, kode_batch, rekonsiliasi]
+      properties:
+        batch_id: { type: string, format: uuid }
+        sppg_id: { type: string, format: uuid }
+        tanggal_masak: { type: string, format: date }
+        kode_batch: { type: string }
+        menu_id: { type: ["string", "null"], format: uuid }
+        jumlah_porsi: { type: ["integer", "null"] }
+        rekonsiliasi:
+          type: object
+          required: [uji_terhubung, laporan_terhubung]
+          properties:
+            uji_terhubung: { type: integer }
+            laporan_terhubung: { type: integer }
+
+    BatchItem:
+      type: object
+      required: [batch_id, sppg, tanggal_masak, kode_batch, perlu_perhatian, jumlah_uji, jumlah_laporan]
+      properties:
+        batch_id: { type: string, format: uuid }
+        sppg:
+          type: object
+          required: [id, nama]
+          properties:
+            id: { type: string, format: uuid }
+            nama: { type: string }
+        tanggal_masak: { type: string, format: date }
+        kode_batch: { type: string }
+        menu_id: { type: ["string", "null"], format: uuid }
+        perlu_perhatian: { type: boolean }
+        jumlah_uji: { type: integer }
+        jumlah_laporan: { type: integer }
+
+    BatchJejakResponse:
+      type: object
+      required: [batch, pra_distribusi, penerimaan, laporan, ringkas]
+      properties:
+        batch: { type: object }
+        pra_distribusi: { type: array, items: { type: object } }
+        penerimaan: { type: array, items: { type: object } }
+        laporan: { type: array, items: { type: object } }
+        ringkas:
+          type: object
+          required: [uji_diterima, uji_ditolak, jumlah_laporan, porsi_terdampak, perlu_perhatian]
+          properties:
+            uji_diterima: { type: integer }
+            uji_ditolak: { type: integer }
+            jumlah_laporan: { type: integer }
+            porsi_terdampak: { type: integer }
+            perlu_perhatian: { type: boolean }
+
+    UjiDetailItem:
+      type: object
+      required: [komponen, indikator, nilai]
+      properties:
+        komponen: { type: string }
+        indikator: { type: string }
+        nilai: { type: string }
+
+    OrganoleptikPayloadBase:
+      type: object
+      required: [sppg_id, batch, waktu_uji, nama_penguji, versi_form, detail]
+      properties:
+        sppg_id: { type: string, format: uuid }
+        batch: { $ref: "#/components/schemas/BatchRefInput" }
+        waktu_uji: { type: string, format: date-time }
+        nama_penguji: { type: string, minLength: 2, maxLength: 150 }
+        versi_form: { type: integer, minimum: 1 }
+        detail:
+          type: array
+          minItems: 1
+          items: { $ref: "#/components/schemas/UjiDetailItem" }
+        alasan: { type: ["string", "null"] }
+        catatan: { type: ["string", "null"], maxLength: 1000 }
+        suhu_celsius: { type: ["number", "null"], minimum: -10, maximum: 100 }
+
+    CreateOrganoleptikPenerimaan:
+      allOf:
+        - $ref: "#/components/schemas/OrganoleptikPayloadBase"
+        - type: object
+          required: [client_id, tipe, penerima_id, waktu_terima, keputusan]
+          properties:
+            client_id: { type: string, format: uuid }
+            tipe: { type: string, const: penerimaan }
+            penerima_id: { type: string, format: uuid }
+            waktu_terima: { type: string, format: date-time }
+            keputusan: { $ref: "#/components/schemas/KeputusanPenerimaan" }
+
+    CreateOrganoleptikPraDistribusi:
+      allOf:
+        - $ref: "#/components/schemas/OrganoleptikPayloadBase"
+        - type: object
+          required: [client_id, tipe, jam_pemorsian, keputusan]
+          properties:
+            client_id: { type: string, format: uuid }
+            tipe: { type: string, const: pra_distribusi }
+            jam_pemorsian: { type: string, format: date-time }
+            keputusan: { $ref: "#/components/schemas/KeputusanPraDistribusi" }
+
+    CreateOrganoleptikRequest:
+      oneOf:
+        - $ref: "#/components/schemas/CreateOrganoleptikPenerimaan"
+        - $ref: "#/components/schemas/CreateOrganoleptikPraDistribusi"
+      discriminator:
+        propertyName: tipe
+
+    OrganoleptikSubmitResponse:
+      type: object
+      required: [server_id, client_id, status_batch, waktu_server]
+      properties:
+        server_id: { type: string, format: uuid }
+        client_id: { type: string, format: uuid }
+        status_batch: { $ref: "#/components/schemas/StatusBatchRecord" }
+        waktu_server: { type: string, format: date-time }
+
+    OrganoleptikListItem:
+      type: object
+      required: [server_id, client_id, tipe, sppg, waktu_uji, nama_penguji, versi_form, keputusan, status_batch, waktu_sinkron]
+      properties:
+        server_id: { type: string, format: uuid }
+        client_id: { type: string, format: uuid }
+        tipe: { $ref: "#/components/schemas/TipeUji" }
+        sppg:
+          type: object
+          properties:
+            id: { type: string, format: uuid }
+            nama: { type: string }
+        penerima:
+          type: ["object", "null"]
+          properties:
+            id: { type: string, format: uuid }
+            nama: { type: string }
+        batch:
+          type: ["object", "null"]
+          properties:
+            id: { type: string, format: uuid }
+            kode: { type: string }
+        kode_batch_manual: { type: ["string", "null"] }
+        status_batch: { $ref: "#/components/schemas/StatusBatchRecord" }
+        waktu_terima: { type: ["string", "null"], format: date-time }
+        jam_pemorsian: { type: ["string", "null"], format: date-time }
+        waktu_uji: { type: string, format: date-time }
+        nama_penguji: { type: string }
+        kepala_sppg_snapshot: { type: ["string", "null"] }
+        versi_form: { type: integer }
+        keputusan: { $ref: "#/components/schemas/KeputusanUji" }
+        alasan: { type: ["string", "null"] }
+        suhu_celsius: { type: ["number", "null"] }
+        waktu_sinkron: { type: string, format: date-time }
+
+    CreateInsidenRequest:
+      type: object
+      required: [client_id, sppg_id, penerima_id, batch, komponen, kategori, jumlah_porsi_terdampak, waktu_kejadian]
+      properties:
+        client_id: { type: string, format: uuid }
+        sppg_id: { type: string, format: uuid }
+        penerima_id: { type: string, format: uuid }
+        batch: { $ref: "#/components/schemas/BatchRefInput" }
+        komponen:
+          type: array
+          minItems: 1
+          items: { type: string }
+        kategori: { $ref: "#/components/schemas/KategoriLaporan" }
+        jumlah_porsi_terdampak: { type: integer, minimum: 1, maximum: 10000 }
+        waktu_kejadian: { type: string, format: date-time }
+        deskripsi: { type: ["string", "null"], maxLength: 1000 }
+
+    InsidenSubmitResponse:
+      type: object
+      required: [server_id, client_id, status, prioritas, status_batch, versi_revisi, waktu_server]
+      properties:
+        server_id: { type: string, format: uuid }
+        client_id: { type: string, format: uuid }
+        status: { $ref: "#/components/schemas/StatusLaporan" }
+        prioritas: { $ref: "#/components/schemas/Prioritas" }
+        status_batch: { $ref: "#/components/schemas/StatusBatchRecord" }
+        versi_revisi: { type: integer }
+        waktu_server: { type: string, format: date-time }
+
+    InsidenFotoResponse:
+      type: object
+      required: [laporan_id, foto]
+      properties:
+        laporan_id: { type: string, format: uuid }
+        foto:
+          type: object
+          required: [ukuran_byte, tipe, waktu_upload]
+          properties:
+            ukuran_byte: { type: integer }
+            tipe: { type: string, enum: [image/jpeg, image/png, image/webp] }
+            waktu_upload: { type: string, format: date-time }
+
+    InsidenListItem:
+      type: object
+      required: [server_id, client_id, sppg, penerima, komponen, kategori, jumlah_porsi_terdampak, waktu_kejadian, status, prioritas, ada_foto, waktu_sinkron]
+      properties:
+        server_id: { type: string, format: uuid }
+        client_id: { type: string, format: uuid }
+        sppg: { type: object }
+        penerima: { type: object }
+        batch: { type: ["object", "null"] }
+        komponen: { type: array, items: { type: string } }
+        kategori: { $ref: "#/components/schemas/KategoriLaporan" }
+        jumlah_porsi_terdampak: { type: integer }
+        waktu_kejadian: { type: string, format: date-time }
+        status: { $ref: "#/components/schemas/StatusLaporan" }
+        prioritas: { $ref: "#/components/schemas/Prioritas" }
+        ada_foto: { type: boolean }
+        baru: { type: boolean }
+        waktu_sinkron: { type: string, format: date-time }
+
+    InsidenDetail:
+      allOf:
+        - $ref: "#/components/schemas/InsidenListItem"
+        - type: object
+          required: [versi_revisi, riwayat_status]
+          properties:
+            deskripsi: { type: ["string", "null"] }
+            foto_url: { type: ["string", "null"], format: uri }
+            tanggapan_terakhir: { type: ["string", "null"] }
+            versi_revisi: { type: integer }
+            riwayat_status:
+              type: array
+              items:
+                type: object
+                required: [status, oleh, waktu]
+                properties:
+                  status: { $ref: "#/components/schemas/StatusLaporan" }
+                  oleh: { type: string }
+                  waktu: { type: string, format: date-time }
+                  tanggapan: { type: ["string", "null"] }
+                  alasan_batal: { type: ["string", "null"] }
+
+    UpdateInsidenStatusRequest:
+      type: object
+      required: [status, versi_revisi]
+      properties:
+        status: { $ref: "#/components/schemas/StatusLaporan" }
+        tanggapan: { type: ["string", "null"], maxLength: 1000 }
+        alasan_batal: { type: ["string", "null"], maxLength: 1000 }
+        versi_revisi: { type: integer, minimum: 1 }
+
+    SyncPushRecord:
+      type: object
+      required: [tipe, client_id, payload]
+      properties:
+        tipe: { type: string, enum: [uji_organoleptik, laporan_masalah] }
+        client_id: { type: string, format: uuid }
+        payload: { type: object }
+
+    SyncPushRequest:
+      type: object
+      required: [device_id, waktu_kirim, records]
+      properties:
+        device_id: { type: string, minLength: 8, maxLength: 128 }
+        waktu_kirim: { type: string, format: date-time }
+        records:
+          type: array
+          minItems: 1
+          maxItems: 50
+          items: { $ref: "#/components/schemas/SyncPushRecord" }
+
+    SyncPushResultItem:
+      type: object
+      required: [client_id, tipe, status]
+      properties:
+        client_id: { type: string, format: uuid }
+        tipe: { type: string, enum: [uji_organoleptik, laporan_masalah] }
+        status: { type: string, enum: [accepted, rejected] }
+        hasil: { type: ["string", "null"], enum: [baru, duplikat, null] }
+        server_id: { type: ["string", "null"], format: uuid }
+        status_batch:
+          oneOf:
+            - $ref: "#/components/schemas/StatusBatchRecord"
+            - type: "null"
+        status_laporan:
+          oneOf:
+            - $ref: "#/components/schemas/StatusLaporan"
+            - type: "null"
+        prioritas:
+          oneOf:
+            - $ref: "#/components/schemas/Prioritas"
+            - type: "null"
+        kode_error:
+          oneOf:
+            - $ref: "#/components/schemas/KodeError"
+            - type: "null"
+        detail:
+          type: ["array", "null"]
+          items: { $ref: "#/components/schemas/ErrorDetail" }
+
+    SyncPushResponse:
+      type: object
+      required: [hasil, waktu_server]
+      properties:
+        hasil:
+          type: array
+          items: { $ref: "#/components/schemas/SyncPushResultItem" }
+        waktu_server: { type: string, format: date-time }
+
+    SyncPullResponse:
+      type: object
+      required: [sejak, next_sejak, punya_lagi, perubahan]
+      properties:
+        sejak: { type: ["string", "null"], format: date-time }
+        next_sejak: { type: string, format: date-time }
+        punya_lagi: { type: boolean }
+        perubahan:
+          type: object
+          properties:
+            status_laporan: { type: array, items: { type: object } }
+            versi_form:
+              oneOf:
+                - $ref: "#/components/schemas/VersiForm"
+                - type: "null"
+            batch: { type: array, items: { type: object } }
+            menu: { type: array, items: { type: object } }
+
+    MenuKomponenItem:
+      type: object
+      required: [komponen, nama]
+      properties:
+        komponen: { type: string }
+        nama: { type: string, minLength: 1, maxLength: 150 }
+        deskripsi: { type: ["string", "null"], maxLength: 500 }
+
+    CreateMenuRequest:
+      type: object
+      required: [sppg_id, tanggal, item]
+      properties:
+        sppg_id: { type: string, format: uuid }
+        tanggal: { type: string, format: date }
+        item:
+          type: array
+          minItems: 1
+          items: { $ref: "#/components/schemas/MenuKomponenItem" }
+        alergen:
+          type: array
+          items: { type: string }
+          default: []
+        catatan_alergi: { type: ["string", "null"], maxLength: 500 }
+        batch_ids:
+          type: array
+          items: { type: string, format: uuid }
+
+    UpdateMenuRequest:
+      type: object
+      required: [versi_revisi]
+      properties:
+        item:
+          type: array
+          minItems: 1
+          items: { $ref: "#/components/schemas/MenuKomponenItem" }
+        alergen:
+          type: array
+          items: { type: string }
+        catatan_alergi: { type: ["string", "null"], maxLength: 500 }
+        versi_revisi: { type: integer, minimum: 1 }
+
+    MenuItemResponse:
+      type: object
+      required: [menu_id, sppg, tanggal, item, alergen, versi_revisi]
+      properties:
+        menu_id: { type: string, format: uuid }
+        sppg:
+          type: object
+          properties:
+            id: { type: string, format: uuid }
+            nama: { type: string }
+        tanggal: { type: string, format: date }
+        item:
+          type: array
+          items: { $ref: "#/components/schemas/MenuKomponenItem" }
+        alergen: { type: array, items: { type: string } }
+        catatan_alergi: { type: ["string", "null"] }
+        batch_ids: { type: array, items: { type: string, format: uuid } }
+        versi_revisi: { type: integer }
+
+    DashboardRingkasanResponse:
+      type: object
+      required: [filter, terakhir_sinkron, ringkasan, tren, catatan_data]
+      properties:
+        filter: { type: object }
+        terakhir_sinkron: { type: string, format: date-time }
+        ringkasan:
+          type: object
+          required: [jumlah_institusi_penerima, jumlah_penerima_manfaat, jumlah_diterima, jumlah_ditolak]
+          properties:
+            jumlah_institusi_penerima: { type: integer }
+            jumlah_penerima_manfaat: { type: integer }
+            jumlah_diterima: { type: integer }
+            jumlah_ditolak: { type: integer }
+        tren: { type: array, items: { type: object } }
+        per_sppg: { type: array, items: { type: object } }
+        catatan_data:
+          type: object
+          properties:
+            menunggu_verifikasi_batch: { type: integer }
+
+    DashboardInsidenResponse:
+      type: object
+      required: [filter, terakhir_sinkron, ringkasan, per_kategori, per_status, tren]
+      properties:
+        filter: { type: object }
+        terakhir_sinkron: { type: string, format: date-time }
+        ringkasan: { type: object }
+        per_kategori: { type: array, items: { type: object } }
+        per_status: { type: array, items: { type: object } }
+        tren: { type: array, items: { type: object } }
+        prioritas_tinggi: { type: array, items: { type: object } }
+
+    DashboardRekapResponse:
+      type: object
+      required: [periode, baris, terakhir_sinkron]
+      properties:
+        periode: { type: string, enum: [harian, mingguan, bulanan] }
+        baris: { type: array, items: { type: object } }
+        terakhir_sinkron: { type: string, format: date-time }
+
+    BatchPerhatianItem:
+      type: object
+      required: [batch_id, kode_batch, sppg, jumlah_laporan, porsi_terdampak, uji_ditolak]
+      properties:
+        batch_id: { type: string, format: uuid }
+        kode_batch: { type: string }
+        sppg: { type: object }
+        jumlah_laporan: { type: integer }
+        porsi_terdampak: { type: integer }
+        kategori_dominan: { type: ["string", "null"] }
+        sejak: { type: ["string", "null"], format: date-time }
+        uji_ditolak: { type: integer }
+
+    RegisterPushTokenRequest:
+      type: object
+      required: [device_id, platform, token_payload]
+      properties:
+        device_id: { type: string, minLength: 8, maxLength: 128 }
+        platform: { $ref: "#/components/schemas/PlatformPush" }
+        token_payload: { type: object }
+
+    NotifikasiItem:
+      type: object
+      required: [id, tipe, judul, isi, ref, prioritas, dibaca, waktu]
+      properties:
+        id: { type: string, format: uuid }
+        tipe: { $ref: "#/components/schemas/TipeNotifikasi" }
+        judul: { type: string }
+        isi: { type: string }
+        ref:
+          type: object
+          required: [jenis, id]
+          properties:
+            jenis: { type: string }
+            id: { type: string, format: uuid }
+        prioritas: { $ref: "#/components/schemas/Prioritas" }
+        dibaca: { type: boolean }
+        waktu: { type: string, format: date-time }
