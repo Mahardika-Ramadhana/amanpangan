@@ -26,7 +26,9 @@
   /* kuning, buat info alergen */
   --color-warning-soft: #fff3d6;
   --color-warning-line: #f0d28c;
-  --color-warning: #8a5300;
+  --color-warning: #8a5300; /* judul */
+  --color-warning-ink: #5c3a00; /* isi teks */
+  --color-warning-chip: #e0b96a; /* garis tepi chip */
 
   --radius-control: 12px; /* tombol, input */
   --radius-card: 15px;
