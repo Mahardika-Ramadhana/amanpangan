@@ -23,10 +23,11 @@ export function Button({
   className = "",
   ...buttonProps
 }: ButtonProps) {
-  // kalau disabled, warnanya selalu abu-abu
+  // Kalau disabled, warnanya selalu abu-abu dan nggak ada efek pencet.
+  // motion-safe: animasinya mati kalau HP-nya disetel "kurangi gerakan".
   const colors = buttonProps.disabled
     ? "cursor-not-allowed bg-muted text-ink-soft"
-    : `cursor-pointer shadow-md active:opacity-90 ${variantStyles[variant]}`;
+    : `cursor-pointer shadow-md transition duration-150 active:opacity-90 motion-safe:active:scale-97 ${variantStyles[variant]}`;
 
   return (
     <button

@@ -8,9 +8,10 @@ describe("date", () => {
     "2026-12-30",
     "2026-12-31",
     "2027-01-01",
+    "2027-01-02",
   ];
 
-  it("ngasih Senin sampai Jumat, termasuk pas ganti tahun", () => {
+  it("ngasih Senin sampai Sabtu, termasuk pas ganti tahun", () => {
     expect(getWorkWeek("2026-12-28")).toEqual(week); // Senin
     expect(getWorkWeek("2026-12-30")).toEqual(week); // Rabu
     expect(getWorkWeek("2027-01-03")).toEqual(week); // Minggu

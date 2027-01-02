@@ -14,7 +14,7 @@ export function getMockMenus(sppgId: string, date: string): MenuItemResponse[] {
   const sppg = mockSppgList[0];
   if (sppgId !== sppg.id) return [];
 
-  const [senin, selasa, , kamis, jumat] = getWorkWeek(date);
+  const [senin, selasa, , kamis, jumat, sabtu] = getWorkWeek(date);
 
   return [
     {
@@ -83,6 +83,20 @@ export function getMockMenus(sppgId: string, date: string): MenuItemResponse[] {
       alergen: ["telur", "gluten"],
       catatan_alergi:
         "Siswa alergi telur/gluten disarankan tidak makan lauk hari ini.",
+      versi_revisi: 1,
+    },
+    {
+      menu_id: "8b1d7c40-2f7e-4a55-8f0e-5a1c9d3e2b05",
+      sppg,
+      tanggal: sabtu,
+      item: [
+        { komponen: "nasi", nama: "Nasi kuning" },
+        { komponen: "sayur", nama: "Urap sayur" },
+        { komponen: "lauk", nama: "Telur balado" },
+        { komponen: "buah", nama: "Melon" },
+      ],
+      alergen: ["telur"],
+      catatan_alergi: null,
       versi_revisi: 1,
     },
   ];

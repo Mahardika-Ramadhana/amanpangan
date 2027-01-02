@@ -13,14 +13,15 @@ export function todayWib(now = new Date()): string {
   }).format(now);
 }
 
-// Senin sampai Jumat di minggu yang sama dengan tanggal yang dikasih.
+// Senin sampai Sabtu di minggu yang sama dengan tanggal yang dikasih.
+// Sabtu ikut karena beberapa sekolah masuk sampai Sabtu.
 export function getWorkWeek(date: string): string[] {
   const time = Date.parse(date);
   // getUTCDay: Minggu = 0. Digeser biar Senin = 0 dan Minggu = 6.
   const daysSinceMonday = (new Date(time).getUTCDay() + 6) % 7;
   const monday = time - daysSinceMonday * DAY_MS;
 
-  return [0, 1, 2, 3, 4].map((i) =>
+  return [0, 1, 2, 3, 4, 5].map((i) =>
     new Date(monday + i * DAY_MS).toISOString().slice(0, 10),
   );
 }

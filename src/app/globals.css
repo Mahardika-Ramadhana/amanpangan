@@ -40,3 +40,61 @@ body {
   /* jangan pakai --font-sans di sini, nanti font-nya nggak kebaca */
   font-family: var(--font-figtree), Arial, Helvetica, sans-serif;
 }
+
+/* Dropdown, dipakai di components/ui/select.tsx */
+.select {
+  appearance: none;
+}
+
+/*
+ * base-select bikin daftar pilihannya bisa kita atur sendiri.
+ * Browser yang belum dukung tetap pakai daftar bawaannya.
+ */
+@supports (appearance: base-select) {
+  .select,
+  .select::picker(select) {
+    appearance: base-select;
+  }
+
+  .select {
+    align-items: center;
+  }
+
+  /* panah bawaan, sudah ada ikon sendiri */
+  .select::picker-icon {
+    display: none;
+  }
+
+  .select::picker(select) {
+    margin-top: 6px;
+    max-height: 320px;
+    padding: 6px;
+    border: 1px solid var(--color-line);
+    border-radius: var(--radius-control);
+    background: var(--color-surface);
+    box-shadow: 0 8px 24px rgb(23 32 27 / 0.12);
+  }
+
+  .select option {
+    min-height: 44px;
+    padding: 0 10px;
+    border-radius: 8px;
+  }
+
+  .select option:hover,
+  .select option:focus-visible {
+    outline: none;
+    background: var(--color-muted);
+  }
+
+  .select option:checked {
+    color: var(--color-primary);
+    font-weight: 700;
+  }
+
+  /* centangnya dipindah ke kanan */
+  .select option::checkmark {
+    order: 1;
+    margin-left: auto;
+  }
+}
