@@ -1,26 +1,40 @@
 @import "tailwindcss";
 
-:root {
-  --background: #ffffff;
-  --foreground: #171717;
-}
-
+/*
+ * Warna dan ukuran diambil dari Figma tab "Laporan Sementara".
+ * Kalau mau ganti warna, cukup ubah di sini.
+ * Contoh pakainya: --color-primary jadi class bg-primary, text-primary, dst.
+ */
 @theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
-}
+  --font-sans: var(--font-figtree);
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
+  --color-primary: #1f4f8f;
+
+  /* latar */
+  --color-page: #f5f6f3;
+  --color-surface: #ffffff; /* kartu, input */
+  --color-muted: #eef0ec; /* kotak ikon, tombol nonaktif */
+
+  /* teks */
+  --color-ink: #17201b;
+  --color-ink-soft: #56625b; /* label, keterangan kecil */
+
+  --color-line: #dde1db; /* garis tepi */
+
+  --color-danger: #b3261e;
+
+  /* kuning, buat info alergen */
+  --color-warning-soft: #fff3d6;
+  --color-warning-line: #f0d28c;
+  --color-warning: #8a5300;
+
+  --radius-control: 12px; /* tombol, input */
+  --radius-card: 15px;
 }
 
 body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+  background: var(--color-page);
+  color: var(--color-ink);
+  /* jangan pakai --font-sans di sini, nanti font-nya nggak kebaca */
+  font-family: var(--font-figtree), Arial, Helvetica, sans-serif;
 }
